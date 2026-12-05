@@ -1,0 +1,95 @@
+name: Telegram Android (standalone APK)
+
+# Сборка ОФИЦИАЛЬНОГО клиента Telegram из исходников
+# https://github.com/TelegramMessenger/Telegram-Android
+# Никаких ключей/секретов не нужно: репозиторий содержит dummy-keystore,
+# google-services.json и заполненные BuildVars (для reproducible builds).
+#
+# Результат: Actions → завершённый запуск → Artifacts → Telegram-standalone-…
+# Это variant "standalone" (как APK с сайта telegram.org), пакет
+# org.telegram.messenger.web — ставится РЯДОМ с обычным Telegram.
+#
+# Первая сборка долгая (примерно 60–120 минут): качаются сабмодули
+# (ffmpeg, tdlib, tgcalls, boringssl…) и компилируется нативный C++ код.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Архитектура APK (arm64 — современные телефоны)"
+        type: choice
+        default: arm64-v8a
+        options: [ arm64-v8a, all ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      ABI: ${{ github.event.inputs.abi || 'arm64-v8a' }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune -a -f || true
+          df -h /
+
+      - name: Clone Telegram sources (with submodules)
+        run: |
+          git clone --depth=1 --recursive --shallow-submodules \
+            https://github.com/TelegramMessenger/Telegram-Android.git Telegram
+
+      - name: JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: SDK packages (API 36 + NDK 27.2 + CMake)
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools" \
+            "ndk;27.2.12479018" "cmake;3.22.1"
+
+      # По умолчанию собираем только arm64-v8a — в 4 раза быстрее нативная
+      # компиляция. "all" = armeabi-v7a + arm64-v8a + x86 + x86_64 (как оригинал).
+      - name: Restrict ABI to arm64-v8a
+        if: env.ABI != 'all'
+        working-directory: Telegram
+        run: |
+          sed -i 's/abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"/abiFilters "arm64-v8a"/' \
+            TMessagesProj_AppStandalone/build.gradle
+          grep -n "abiFilters" TMessagesProj_AppStandalone/build.gradle
+
+      - name: Build standalone APK
+        working-directory: Telegram
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_AppStandalone:assembleAfatStandalone --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find Telegram/TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
+          ls -la out/
+          echo "## Telegram standalone APK" >> "$GITHUB_STEP_SUMMARY"
+          ls -la out/ >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Telegram-standalone-${{ env.ABI }}
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 7
