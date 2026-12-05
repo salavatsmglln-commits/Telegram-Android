@@ -30,7 +30,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
       ABI: ${{ github.event.inputs.abi || 'arm64-v8a' }}
 
@@ -40,6 +40,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
             /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
           sudo docker image prune -a -f || true
+          # setup-android ставит SDK в /usr/local/lib/android/sdk (ANDROID_SDK_ROOT).
+          # Папку удалили выше — пересоздаём и отдаём пользователю runner,
+          # иначе действие падает с permission denied.
+          sudo mkdir -p /usr/local/lib/android/sdk
+          sudo chown -R "$USER" /usr/local/lib/android
           df -h /
 
       - name: Clone Telegram sources (with submodules)
@@ -70,7 +75,19 @@ jobs:
         run: |
           sed -i 's/abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"/abiFilters "arm64-v8a"/' \
             TMessagesProj_AppStandalone/build.gradle
-          grep -n "abiFilters" TMessagesProj_AppStandalone/build.gradle
+          # Библиотечный модуль иначе компилирует C++ под все 4 архитектуры —
+          # ограничиваем и его, чтобы сборка была в ~4 раза быстрее.
+          python3 - <<'PYEOF'
+          import re
+          p = 'TMessagesProj/build.gradle'
+          s = open(p).read()
+          pat = r'defaultConfig \{\s*\n(\s*)minSdk 23'
+          repl = lambda m: 'defaultConfig {\n' + m.group(1) + 'ndk { abiFilters "arm64-v8a" }\n' + m.group(1) + 'minSdk 23'
+          s2, n = re.subn(pat, repl, s, count=1)
+          assert n == 1, 'defaultConfig with minSdk 23 not found'
+          open(p, 'w').write(s2)
+          PYEOF
+          grep -n "abiFilters" TMessagesProj_AppStandalone/build.gradle TMessagesProj/build.gradle
 
       - name: Build standalone APK
         working-directory: Telegram
